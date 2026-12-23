@@ -1,0 +1,35 @@
+.gradle/
+**/build/
+local.properties
+.idea/
+*.iml
+*.jks
+*.keystore
+*.p12
+*.apk
+*.aab
+
+# Не коммитить локальные секреты подписи, токены, резервные копии ключей и сборки.
+.env
+.env.*
+key.properties
+keystore.properties
+signing.properties
+*.pfx
+*.pk8
+*.pkcs12
+*.jwk
+*.key
+*.pem
+secrets/
+*.idsig
+*.apks
+*.hprof
+*.log
+out/
+.cxx/
+captures/
+.DS_Store
+
+# Единственный намеренно публикуемый PEM: открытый сертификат подписи приложения.
+!/signing/release-cert.pem
