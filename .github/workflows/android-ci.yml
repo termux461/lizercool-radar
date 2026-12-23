@@ -29,6 +29,17 @@ jobs:
         run: |
           bash gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
           bash qa/release-check.sh app/build/outputs/apk/debug/app-debug.apk
+      - name: Install official Ubuntu emulator runtime libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libpulse0 libasound2t64 libgl1 libegl1 libvulkan1 \
+            libx11-6 libx11-xcb1 libxkbcommon0 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-xinerama0 libxcb-randr0 libxcb-xfixes0 \
+            libxcb-icccm4 libxcb-keysyms1 libxcb-render-util0 libnss3 \
+            libxcomposite1 libxcursor1 libxdamage1 libxi6 libxrandr2 libxtst6
       - name: Test onboarding, secure storage and background controls on a clean emulator
         shell: bash
         run: |
@@ -62,9 +73,17 @@ jobs:
           test -c /dev/kvm || { echo 'Hosted runner lacks /dev/kvm'; exit 1; }
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           "$emu" -accel-check 2>&1 | tee "$logdir/acceleration.log"
-          "$emu" -version >"$logdir/version.log" 2>&1
-          "$adb" version >>"$logdir/version.log"
-          cat "$logdir/version.log"
+          emu_dir="$ANDROID_HOME/emulator"
+          qemu="$emu_dir/qemu/linux-x86_64/qemu-system-x86_64"
+          test -x "$qemu"
+          env LD_LIBRARY_PATH="$emu_dir/lib64:$emu_dir/lib64/qt/lib:$emu_dir/lib64/gles_swiftshader:$emu_dir/lib64/vulkan" \
+            ldd "$qemu" | tee "$logdir/linked-libraries.log"
+          if grep -F 'not found' "$logdir/linked-libraries.log"; then
+            echo 'Missing emulator shared library dependencies'
+            exit 1
+          fi
+          "$emu" -version 2>&1 | tee "$logdir/version.log"
+          "$adb" version 2>&1 | tee -a "$logdir/version.log"
           # Do not wait-for-device blindly: start adb first, then watch the
           # emulator process while polling exactly its chosen serial.
           "$adb" kill-server
