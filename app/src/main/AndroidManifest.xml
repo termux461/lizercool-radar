@@ -3,6 +3,17 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- Only used after an explicit Install action; Android owns unknown-source consent. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <queries>
+        <intent>
+            <action android:name="android.content.pm.action.CONFIRM_INSTALL"/>
+        </intent>
+        <intent>
+            <action android:name="android.settings.MANAGE_UNKNOWN_APP_SOURCES"/>
+            <data android:scheme="package"/>
+        </intent>
+    </queries>
     <application
         android:allowBackup="false"
         android:fullBackupContent="false"
@@ -20,5 +31,6 @@
             </intent-filter>
         </activity>
         <receiver android:name=".PauseReceiver" android:exported="false"/>
+        <receiver android:name=".UpdateInstallReceiver" android:exported="false"/>
     </application>
 </manifest>

@@ -1,11 +1,27 @@
 name: Sign Android release
 on:
   workflow_dispatch:
+    inputs:
+      publish_public_update:
+        description: 'Publish only the signed APK and update metadata to public GitHub Pages'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Existing tag android-vMAJOR.MINOR.PATCH on this exact default-branch commit'
+        required: false
+        type: string
+      initialize_pages:
+        description: 'Allow missing previous feed for the first public deployment only'
+        type: boolean
+        default: false
 
 # Only trusted default-branch source. Configure the android-release environment
 # to restrict branches to the default branch and require an owner reviewer.
 permissions:
   contents: read
+concurrency:
+  group: android-release-publication
+  cancel-in-progress: false
 jobs:
   build:
     if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
@@ -16,7 +32,16 @@ jobs:
       cert_sha256: ${{ steps.identity.outputs.cert_sha256 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Check explicitly selected publication tag
+        if: inputs.publish_public_update
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^android-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'Expected stable Android release tag'; exit 1; }
+          [[ "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" == "$GITHUB_SHA" ]] || { echo 'Release tag must identify this exact default-branch commit'; exit 1; }
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with: { distribution: temurin, java-version: '21' }
       - name: Install SDK and check Gradle wrapper
@@ -50,6 +75,8 @@ jobs:
     environment: android-release
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      signed_sha256: ${{ steps.sealed.outputs.signed_sha256 }}
     steps:
       # No checkout, Gradle or project scripts on the signing runner.
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
@@ -135,6 +162,11 @@ jobs:
           grep -E '^Verified using v(2|3) scheme.*: true$' "$private/signature.txt"
           grep -Fxiq "Signer #1 certificate SHA-256 digest: $EXPECTED_CERT" "$private/signature.txt"
           (cd release && sha256sum LizerCool-Radar-release.apk > SHA256SUMS)
+      - name: Record verified signed APK digest
+        id: sealed
+        run: |
+          set -eu
+          printf 'signed_sha256=%s\n' "$(sha256sum release/LizerCool-Radar-release.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: signed-release-${{ github.sha }}
@@ -143,3 +175,126 @@ jobs:
             release/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
+
+
+  prepare-public-update:
+    if: inputs.publish_public_update
+    needs: [build, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      version_code: ${{ steps.stage.outputs.version_code }}
+      manifest_sha256: ${{ steps.stage.outputs.manifest_sha256 }}
+    steps:
+      # Preparation is credential-free; never run repo code on the signing job.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with: { distribution: temurin, java-version: '21' }
+      - name: Install official APK inspection tools
+        run: bash .github/scripts/setup-android-sdk.sh 'build-tools;35.0.0'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: signed-release-${{ github.sha }}
+          path: incoming-release
+      - name: Verify monotonic feed and stage only public APK assets
+        id: stage
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          INIT_PAGES: ${{ inputs.initialize_pages }}
+          APK_SHA: ${{ needs.sign.outputs.signed_sha256 }}
+          CERT_SHA: ${{ needs.build.outputs.cert_sha256 }}
+          RUN_ID: ${{ github.run_id }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s .github/scripts/tests -v
+          prev="$RUNNER_TEMP/previous-radar-feed.json"
+          feed="https://termux461.github.io/lizercool-radar/updates/latest.json?check=$RUN_ID"
+          # Check status before body limits; the standard Pages 404 HTML can
+          # exceed 8 KiB on the first deployment.
+          code="$(curl --silent --show-error --retry 3 --proto '=https' --max-time 45 \
+            --header 'Cache-Control: no-cache' --head --output /dev/null --write-out '%{http_code}' "$feed")"
+          case "$code" in
+            200)
+              code="$(curl --fail --silent --show-error --retry 3 --proto '=https' --max-time 45 --max-filesize 8192 \
+                --header 'Cache-Control: no-cache' --output "$prev" --write-out '%{http_code}' "$feed")"
+              [[ "$code" == 200 ]] || { echo 'Existing feed redirected or changed'; exit 1; }
+              previous=(--previous "$prev")
+              ;;
+            404)
+              [[ "$INIT_PAGES" == true ]] || { echo 'Missing feed; initialize only on first publication'; exit 1; }
+              previous=(--first-release)
+              ;;
+            *) echo "Cannot verify existing public feed (HTTP $code)"; exit 1;;
+          esac
+          python3 .github/scripts/build-update-site.py \
+            --apk incoming-release/LizerCool-Radar-release.apk \
+            --build-tools "$ANDROID_HOME/build-tools/35.0.0" \
+            --output "$RUNNER_TEMP/radar-pages" \
+            --sha256 "$APK_SHA" --cert-sha256 "$CERT_SHA" \
+            --release-tag "$RELEASE_TAG" "${previous[@]}"
+          meta="$RUNNER_TEMP/radar-pages/updates/latest.json"
+          printf 'version_code=%s\n' "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["versionCode"])' "$meta")" >> "$GITHUB_OUTPUT"
+          printf 'manifest_sha256=%s\n' "$(sha256sum "$meta" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: ${{ runner.temp }}/radar-pages
+          retention-days: 1
+
+  deploy-public-update:
+    if: inputs.publish_public_update
+    needs: prepare-public-update
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Pages requires owner configuration in advance. Never auto-enable a site.
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish verified APK-only static site
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+
+  verify-public-update:
+    if: inputs.publish_public_update
+    needs: [sign, prepare-public-update, deploy-public-update]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Verify the public manifest and APK without credentials
+        env:
+          VERSION_CODE: ${{ needs.prepare-public-update.outputs.version_code }}
+          META_SHA: ${{ needs.prepare-public-update.outputs.manifest_sha256 }}
+          APK_SHA: ${{ needs.sign.outputs.signed_sha256 }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]
+          [[ "$META_SHA" =~ ^[a-f0-9]{64}$ && "$APK_SHA" =~ ^[a-f0-9]{64}$ ]]
+          base='https://termux461.github.io/lizercool-radar/updates'
+          tmp="$(mktemp -d "$RUNNER_TEMP/radar-public-check.XXXXXX")"
+          trap 'rm -rf -- "$tmp"' EXIT
+          ready=false
+          for i in $(seq 1 18); do
+            if code="$(curl --fail --silent --show-error --proto '=https' --max-time 10 --max-filesize 8192 \
+               --header 'Cache-Control: no-cache' --write-out '%{http_code}' --output "$tmp/latest.json" "$base/latest.json?check=$RUN_ID-$i")"; then
+              if [[ "$code" == 200 ]] && printf '%s  %s\n' "$META_SHA" "$tmp/latest.json" | sha256sum -c --status -; then
+                ready=true
+                break
+              fi
+            fi
+            sleep 5
+          done
+          [[ "$ready" == true ]] || { echo 'Published manifest is not yet available or does not match'; exit 1; }
+          code="$(curl --fail --silent --show-error --proto '=https' --retry 3 --max-time 90 --max-filesize 67108864 \
+            --write-out '%{http_code}' --output "$tmp/radar.apk" "$base/radar-$VERSION_CODE.apk")"
+          [[ "$code" == 200 ]] || { echo 'Unexpected APK response status'; exit 1; }
+          printf '%s  %s\n' "$APK_SHA" "$tmp/radar.apk" | sha256sum --check -

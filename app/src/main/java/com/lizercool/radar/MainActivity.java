@@ -32,6 +32,11 @@ public final class MainActivity extends Activity {
     private final Handler handler=new Handler(Looper.getMainLooper());
     private SecureStore store;
     private RadarUi ui;
+    private UpdateUi updates;
+    UpdateUi updates(){return updates;}
+    boolean updaterVisible(){return visible && alive() && !failed;}
+    boolean enrolledForUpdateChecks(){return screen>=3 && screen!=12;}
+    boolean mayOfferUpdate(){return updaterVisible() && !busy() && screen!=2 && screen!=7 && screen!=11 && hasWindowFocus();}
     private SharedPreferences prefs,statusPrefs;
     private int screen=1;
     private boolean started,visible,notificationRequest,failed;
@@ -87,6 +92,7 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         store=new SecureStore(this);prefs=getSharedPreferences(PREFS,MODE_PRIVATE);
         statusPrefs=getSharedPreferences("radar_status_v1",MODE_PRIVATE);
+        updates=new UpdateUi(this);
         guarded(()->{
             ui=new RadarUi(this,themeMode());
             int first=entryScreen();
@@ -117,15 +123,15 @@ public final class MainActivity extends Activity {
             observe.run();
         }
     }
-    @Override protected void onResume(){super.onResume();visible=true;}
-    @Override protected void onPause(){visible=false;cancelOwned();super.onPause();}
+    @Override protected void onResume(){super.onResume();visible=true;if(!failed)updates.resume();}
+    @Override protected void onPause(){visible=false;updates.pause();cancelOwned();super.onPause();}
     @Override protected void onStop(){
         started=false;cancelOwned();handler.removeCallbacks(observe);
         prefs.unregisterOnSharedPreferenceChangeListener(changed);
         statusPrefs.unregisterOnSharedPreferenceChangeListener(changed);
         super.onStop();
     }
-    @Override protected void onDestroy(){if(Build.VERSION.SDK_INT>=33 && modernBack!=null){getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(modernBack);modernBack=null;}cancelOwned();operations.shutdownNow();handler.removeCallbacksAndMessages(null);super.onDestroy();}
+    @Override protected void onDestroy(){updates.destroy();if(Build.VERSION.SDK_INT>=33 && modernBack!=null){getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(modernBack);modernBack=null;}cancelOwned();operations.shutdownNow();handler.removeCallbacksAndMessages(null);super.onDestroy();}
     @Override protected void onSaveInstanceState(Bundle b){
         super.onSaveInstanceState(b);b.putInt("screen",screen);
         // Other Views, notably text fields, must not stash invitation codes.

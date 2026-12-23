@@ -133,6 +133,9 @@ jobs:
               'grantOriginBindingAndTamper',
               'rollingBudgetAcrossProcessAndClockRollback',
               'persistedRetryAndConfirmedDeletion',
+              'receiverIsPrivateAndNoPrivilegedInstallPermission',
+              'refusesImplicitMismatchedAndUriGrantConfirmations',
+              'explicitNonSystemTargetIsRejected',
           }
           assert required <= names, 'Missing device tests: ' + str(required - names)
           failed = [c.get('name') for c in cases if any(c.find(tag) is not None for tag in ('failure', 'error', 'skipped'))]

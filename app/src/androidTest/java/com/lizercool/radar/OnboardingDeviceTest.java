@@ -40,11 +40,14 @@ public class OnboardingDeviceTest {
         Instrumentation ins=InstrumentationRegistry.getInstrumentation(); Context c=ins.getTargetContext();
         SecureStore store=new SecureStore(c);
         org.junit.Assume.assumeTrue("Requires a clean, standalone QA installation", !store.consent() && store.token().isEmpty());
+        long lastBefore=c.getSharedPreferences("radar_updates_v1",Context.MODE_PRIVATE).getLong("last",0);
         Activity a=ins.startActivitySync(new Intent(c,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         try {
             ins.waitForIdleSync();
             ins.runOnMainSync(()-> {
                 View root=a.getWindow().getDecorView();
+                assertNotNull(find(root,"Проверить обновления"));
+                assertEquals(lastBefore,c.getSharedPreferences("radar_updates_v1",Context.MODE_PRIVATE).getLong("last",0));
                 TextView next=find(root,"Продолжить"); assertNotNull(next); assertFalse(next.isEnabled());
                 TextView cb=find(root,"Разрешаю передавать эти данные."); assertTrue(cb instanceof CheckBox);
                 cb.performClick(); assertTrue(next.isEnabled()); next.performClick();
@@ -54,6 +57,7 @@ public class OnboardingDeviceTest {
                 View root=a.getWindow().getDecorView();
                 assertNotNull(find(root,"Подключить устройство"));
                 assertEquals(4,countInputs(root));
+                assertNotNull(find(root,"Проверить обновления"));
                 TextView submit=find(root,"Отправить заявку"); assertNotNull(submit); assertFalse(submit.isEnabled());
             });
             assertTrue(store.token().isEmpty()); assertFalse(store.background()); assertFalse(store.publicOptIn());

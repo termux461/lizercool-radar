@@ -127,6 +127,9 @@ public final class SettingsScreens {
                 .setNegativeButton("Отмена",null).show());
         u.divider(c);u.row(c,"Сервер",safeServer(s.origin()));
         u.divider(c);u.row(c,"Тип сети","mobile".equals(s.netType())?"Мобильная":"Wi-Fi / фиксированная");
+        u.divider(c);u.row(c,"Обновления","Проверить  ›",a.updates()::manualCheck);
+        u.divider(c);u.toggle(c,"Искать обновления при открытии",a.updates().autoEnabled(),a.updates()::setAutoEnabled);
+        u.gap(p,8);u.note(p,"Безлимитная сеть, не чаще раза в сутки. GitHub видит IP; APK скачивается только по твоей команде.");
         u.gap(p,26);u.label(p,"КОНФИДЕНЦИАЛЬНОСТЬ");u.gap(p,9);
         LinearLayout privacy=u.card(p);
         u.text(privacy,"Какие данные уходят?",15,u.ink,true);u.gap(privacy,8);

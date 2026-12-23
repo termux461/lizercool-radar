@@ -33,11 +33,17 @@ cert=re.search(r"^Signer #1 certificate SHA-256 digest: (\w{64})$",sig,re.M)
 must(cert,"signer certificate not found")
 expected=os.getenv("RADAR_CERT_SHA256","").replace(":","").lower()
 if expected: must(cert.group(1).lower()==expected,"signing certificate fingerprint mismatch")
-must(re.search(r"^package: name='com\.lizercool\.radar' versionCode='1' versionName='0\.1\.0'",b,re.M),"unexpected application/version")
+# Tie checks to the release declared in this reviewed source revision, not
+# forever to the initial 0.1.0 build.
+gradle=(Path(here)/"app/build.gradle").read_text(encoding="utf-8")
+codes=re.findall(r"^\s*versionCode\s+([0-9]+)\s*$",gradle,re.M)
+names=re.findall(r"^\s*versionName\s+'([0-9]+\.[0-9]+\.[0-9]+)'\s*$",gradle,re.M)
+must(len(codes)==len(names)==1,"cannot identify reviewed Gradle version")
+must(re.search(r"^package: name='com\.lizercool\.radar' versionCode='"+re.escape(codes[0])+r"' versionName='"+re.escape(names[0])+r"'",b,re.M),"unexpected application/version")
 must("sdkVersion:'29'" in b and "targetSdkVersion:'36'" in b,"unexpected SDK range")
 must("launchable-activity: name='com.lizercool.radar.MainActivity'" in b,"launcher missing")
 perms=set(re.findall(r"^uses-permission[^:]*: name='([^']+)'",b,re.M))
-required={"android.permission.INTERNET","android.permission.ACCESS_NETWORK_STATE","android.permission.POST_NOTIFICATIONS"}
+required={"android.permission.INTERNET","android.permission.ACCESS_NETWORK_STATE","android.permission.POST_NOTIFICATIONS","android.permission.REQUEST_INSTALL_PACKAGES"}
 allowed=required|{"android.permission.WAKE_LOCK","android.permission.RECEIVE_BOOT_COMPLETED","android.permission.FOREGROUND_SERVICE","com.lizercool.radar.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"}
 must(required<=perms and perms<=allowed, "unexpected or missing permissions: "+str(perms))
 print("APK:",Path(apk).name,os.path.getsize(apk),"bytes; SHA-256",digest(apk))

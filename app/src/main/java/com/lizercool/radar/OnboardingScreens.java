@@ -52,6 +52,9 @@ final class OnboardingScreens {
         Button next = ui.button(page, "Продолжить", () -> { if (accept.isChecked()) a.acceptConsent(); });
         next.setEnabled(false);
         accept.setOnCheckedChangeListener((v, yes) -> next.setEnabled(yes));
+        ui.gap(page,8);ui.secondary(page,"Проверить обновления",a.updates()::manualCheck);
+        ui.note(page,"После подключения Radar проверяет версию на GitHub при открытии в безлимитной сети. Это можно отключить в настройках.");
+
     }
 
     // Non-secret inputs survive orientation/night/split-screen recreation in memory only.
@@ -150,6 +153,7 @@ final class OnboardingScreens {
             }, 350);
         });
         update.run();
+        ui.gap(page,8);ui.secondary(page,"Проверить обновления",a.updates()::manualCheck);
         if (a.busy()) submit.postDelayed(new Runnable() {
             @Override public void run() {
                 if (!submit.isAttachedToWindow()) return;
