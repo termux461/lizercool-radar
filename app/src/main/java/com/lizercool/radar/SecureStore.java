@@ -12,6 +12,8 @@ import org.json.JSONObject;
 import java.io.*;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.*;
 import java.util.*;
 import javax.crypto.*;
@@ -32,12 +34,33 @@ public final class SecureStore {
     private static final long HOUR=3_600_000L, DAY=24*HOUR, MIB=1L<<20;
     private static final int MAX_STATE=192*1024, MAX_EVENTS=24, MAX_HISTORY=100;
     private static final SecureRandom RNG = new SecureRandom();
-    private final File file;
-    private final File newFile;
-    public SecureStore(Context context) {
-        File dir = context.getApplicationContext().getNoBackupFilesDir();
-        file = new File(dir, "radar-node.v1");
-        newFile = new File(dir, "radar-node.new");
+    public enum Failure { STORAGE_IO, KEY_UNAVAILABLE, STATE_UNREADABLE, STATE_VERSION }
+    /** Carries only a non-sensitive classification; provider/parser text can contain local data. */
+    public static final class StoreException extends IllegalStateException {
+        private final Failure failure;
+        private StoreException(Failure failure) {
+            super("Защищённое хранилище Radar недоступно");
+            this.failure=failure;
+        }
+        public Failure reason() { return failure; }
+    }
+    private final Context app;
+    public SecureStore(Context context) { app=context.getApplicationContext(); }
+
+    // File.exists() conflates missing data with an inaccessible directory. Only ENOENT
+    // for the final entry under a real, accessible private directory means first launch.
+    static long stateSize(File dir) {
+        if(dir==null) throw new StoreException(Failure.STORAGE_IO);
+        try {
+            if(!Files.readAttributes(dir.toPath(),BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS).isDirectory())
+                throw new StoreException(Failure.STORAGE_IO);
+            BasicFileAttributes state;
+            try { state=Files.readAttributes(new File(dir,"radar-node.v1").toPath(),BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS); }
+            catch(NoSuchFileException absent) { return -1; }
+            if(!state.isRegularFile() || state.size()<29 || state.size()>MAX_STATE)
+                throw new StoreException(Failure.STATE_UNREADABLE);
+            return state.size();
+        } catch(IOException | SecurityException e) { throw new StoreException(Failure.STORAGE_IO); }
     }
     private static String hex(byte[] a) {
         char[] chars=new char[a.length*2], h="0123456789abcdef".toCharArray();
@@ -58,32 +81,33 @@ public final class SecureStore {
         Key current=keys.getKey(ALIAS,null);
         if (current instanceof SecretKey) return (SecretKey)current;
         // Never regenerate a key for an existing ciphertext: corruption/lost key is not a fresh device.
-        if (!create || current!=null) throw new KeyStoreException("Ключ устройства недоступен");
+        if (!create || current!=null || keys.containsAlias(ALIAS)) throw new KeyStoreException("Ключ устройства недоступен");
         KeyGenerator gen=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");
         gen.init(new KeyGenParameterSpec.Builder(ALIAS,KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256).setRandomizedEncryptionRequired(true).build());
         return gen.generateKey();
     }
-    private JSONObject load() throws Exception {
-        if (!file.exists()) return new JSONObject();
-        long len=file.length();
-        if(len<29 || len>MAX_STATE) throw new IOException("Неверный размер хранилища");
+    private JSONObject load(File file,long len) throws Exception {
+        if (len==-1) return new JSONObject();
         byte[] blob=new byte[(int)len]; try(DataInputStream in=new DataInputStream(new FileInputStream(file))) {
             in.readFully(blob); if(in.read()!=-1) throw new IOException("Изменён размер хранилища");
         }
-        if (blob[0]!=1) throw new IOException("Неподдерживаемая версия хранилища");
+        if (blob[0]!=1) throw new StoreException(Failure.STATE_VERSION);
         Cipher c=Cipher.getInstance("AES/GCM/NoPadding");
         c.init(Cipher.DECRYPT_MODE,key(false),new GCMParameterSpec(128,blob,1,12)); c.updateAAD(AAD);
-        byte[] plain=c.doFinal(blob,13,blob.length-13);
+        byte[] plain;
+        try { plain=c.doFinal(blob,13,blob.length-13); }
+        catch(BadPaddingException e) { throw new StoreException(Failure.STATE_UNREADABLE); }
         try { return new JSONObject(new String(plain,StandardCharsets.UTF_8)); }
         finally { Arrays.fill(plain,(byte)0); }
     }
-    private void save(JSONObject state) throws Exception {
+    private void save(JSONObject state,File file,boolean fresh) throws Exception {
+        File newFile=new File(file.getParentFile(),"radar-node.new");
         byte[] plain=state.toString().getBytes(StandardCharsets.UTF_8);
         try {
             if(plain.length+29>MAX_STATE) throw new IOException("Превышен размер хранилища");
-            Cipher c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.ENCRYPT_MODE,key(!file.exists())); c.updateAAD(AAD);
+            Cipher c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.ENCRYPT_MODE,key(fresh)); c.updateAAD(AAD);
             byte[] iv=c.getIV();
             if(iv.length!=12) throw new GeneralSecurityException("Недопустимый IV");
             byte[] ct=c.doFinal(plain);
@@ -98,11 +122,22 @@ public final class SecureStore {
     private interface Op<T>{T run(JSONObject s) throws Exception;}
     private <T> T access(boolean write,Op<T> op){
         synchronized(LOCK){
-            try { JSONObject s=load(); T value=op.run(s); if(write) save(s); return value; }
-            catch(IllegalArgumentException ex){throw ex;}
-            catch(Exception ex){ // Do not leak potentially sensitive parser exception messages to logs/UI.
-                throw new IllegalStateException("Защищённое хранилище Radar недоступно");
-            }
+            try {
+                File dir=app.getNoBackupFilesDir();
+                long len=stateSize(dir);
+                File file=new File(dir,"radar-node.v1");
+                JSONObject s=load(file,len);
+                // A durable stop survives a failed Keystore transaction. Recovered state
+                // cannot adopt its previous running generation; any later write commits this pause.
+                if(PauseLatch.denied(app) && !s.optBoolean("paused",true)){stop(s);bump(s);}
+                T value=op.run(s);
+                if(write) save(s,file,len==-1);
+                return value;
+            } catch(StoreException | IllegalArgumentException ex){throw ex;}
+            catch(GeneralSecurityException | ProviderException ex){throw new StoreException(Failure.KEY_UNAVAILABLE);}
+            catch(org.json.JSONException ex){throw new StoreException(Failure.STATE_UNREADABLE);}
+            catch(Exception ex){throw new StoreException(Failure.STORAGE_IO);}
+
         }
     }
     private <T> T read(Op<T> op){return access(false,op);}
@@ -120,6 +155,10 @@ public final class SecureStore {
     }
 
     public long generation(){return read(s->s.optLong("gen",0));}
+    /** Applies only local response effects while other instances cannot change identity/policy. No network IO. */
+    boolean commitResponseFor(long expected,java.util.function.BooleanSupplier local) {
+        synchronized(LOCK) { return generation()==expected && local.getAsBoolean(); }
+    }
     public boolean canMeasure(long expectedGeneration){return read(s->s.optLong("gen",0)==expectedGeneration && allowed(s));}
     public boolean consent(){return read(s->s.optBoolean("consent",false));}
     public boolean paused(){return read(s->s.optBoolean("paused",true));}
@@ -186,14 +225,23 @@ public final class SecureStore {
             if(s.optBoolean("background")==enabled)return null;
             s.put("background",enabled); bump(s); return null;});
     }
+    private void latchStop(){
+        PauseLatch.signal(app);
+        try{PauseLatch.persist(app);}catch(Exception e){throw new StoreException(Failure.STORAGE_IO);}
+    }
     public void setPaused(boolean paused){
-        write(s->{
-            if(!paused && (!s.optBoolean("public") || !s.optBoolean("consent") || s.optBoolean("delete") || s.optString("token","").isEmpty()))
-                throw new IllegalArgumentException("Сначала подключись и дай согласие");
-            if(s.optBoolean("paused",true)==paused)return null;
-            if(paused)stop(s); else{s.put("paused",false);s.put("pauseDirty",true);}
-            bump(s); return null;
-        });
+        synchronized(LOCK){
+            if(paused)latchStop();
+            long stamp=PauseLatch.stamp(app);
+            write(s->{
+                if(!paused && (!s.optBoolean("public") || !s.optBoolean("consent") || s.optBoolean("delete") || s.optString("token","").isEmpty()))
+                    throw new IllegalArgumentException("Сначала подключись и дай согласие");
+                if(s.optBoolean("paused",true)==paused)return null;
+                if(paused)stop(s); else{s.put("paused",false);s.put("pauseDirty",true);}
+                bump(s); return null;
+            });
+            if(!paused)try{PauseLatch.release(app,stamp);}catch(Exception e){throw new StoreException(Failure.STORAGE_IO);}
+        }
     }
     public void markPauseSynced(){markPauseSynced(paused());}
     public void markPauseSynced(boolean expected){write(s->{if(s.optBoolean("paused",true)==expected)s.put("pauseDirty",false);return null;});}
@@ -213,7 +261,10 @@ public final class SecureStore {
         s.put("delete",registered);s.put("consent",false);s.put("public",false);s.put("background",false);stop(s);
     }
     public void requestDelete(){
-        write(s->{minimizeForDeletion(s);bump(s);return null;});
+        synchronized(LOCK){
+            latchStop();
+            write(s->{minimizeForDeletion(s);bump(s);return null;});
+        }
     }
     /** Drop all personally identifying data; preserve anonymous 24h budget to prevent cycling registration. */
     public void clearDevice(){

@@ -13,9 +13,10 @@ import javax.net.ssl.HttpsURLConnection;
 
 /** Anonymous signed-APK channel, intentionally isolated from Radar enrollment and measurement. */
 final class UpdateFeed {
-    static final String BASE="https://termux461.github.io/lizercool-radar/updates/";
+    static final String BASE="https://raw.githubusercontent.com/termux461/lizercool-radar/android-updates/updates/";
     private static final int MANIFEST_LIMIT=8192;
     static final long DAY=TimeUnit.DAYS.toMillis(1);
+    static final long RETRY_DELAY=TimeUnit.MINUTES.toMillis(15);
     interface Open { HttpsURLConnection connect(URL url) throws IOException; }
     interface Policy { void check() throws IOException; }
     private final Open opener;
@@ -24,7 +25,10 @@ final class UpdateFeed {
     private HttpsURLConnection active;
     UpdateFeed(Open opener) { this(opener,()->{}); }
     UpdateFeed(Open opener,Policy policy){this.opener=opener;this.policy=policy;}
-    static boolean due(long now,long last){return last<=0 || now<last || now-last>=DAY;}
+    private static boolean elapsed(long now,long last,long interval){return last<=0 || now<last || now-last>=interval;}
+    static boolean due(long now,long lastSuccess,long lastAttempt){
+        return elapsed(now,lastSuccess,DAY) && elapsed(now,lastAttempt,RETRY_DELAY);
+    }
 
     static final class Release {
         final int versionCode;

@@ -112,12 +112,6 @@ public final class RadarUi {
         }
         if (Build.VERSION.SDK_INT>=30) {
             win.setDecorFitsSystemWindows(false);
-            WindowInsetsController ctrl=win.getInsetsController();
-            if(ctrl!=null) {
-                int flags=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                ctrl.setSystemBarsAppearance(dark?0:flags,flags);
-            }
         } else {
             win.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                     | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
@@ -168,7 +162,19 @@ public final class RadarUi {
                 scroll.removeOnLayoutChangeListener(this); scroll.scrollTo(0,readingY);
             }
         });
-        activity.setContentView(frame); frame.requestApplyInsets();
+        activity.setContentView(frame);
+        // PhoneWindow.getInsetsController() can dereference null decor before the first
+        // setContentView. A posted callback runs after attachment, including on cold start.
+        if(Build.VERSION.SDK_INT>=30)frame.post(()->{
+            if(!frame.isAttachedToWindow())return;
+            WindowInsetsController ctrl=frame.getWindowInsetsController();
+            if(ctrl!=null){
+                int flags=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                ctrl.setSystemBarsAppearance(dark?0:flags,flags);
+            }
+        });
+        frame.requestApplyInsets();
         return body;
     }
     private void addTabs(LinearLayout frame,int selected,IntConsumer action) {

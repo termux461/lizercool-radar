@@ -13,6 +13,7 @@ public final class PauseReceiver extends BroadcastReceiver {
         if(intent==null || !RadarScheduler.ACTION_PAUSE.equals(intent.getAction()))return;
         final Context c=context.getApplicationContext();
         // Make in-flight I/O cancellable immediately even if secure-storage I/O needs time.
+        PauseLatch.signal(c);
         VolunteerRunner.cancelAll(c);
         PendingResult pending=goAsync();
         EXEC.execute(()->{

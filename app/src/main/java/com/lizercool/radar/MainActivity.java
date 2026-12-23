@@ -11,6 +11,9 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -34,9 +37,9 @@ public final class MainActivity extends Activity {
     private RadarUi ui;
     private UpdateUi updates;
     UpdateUi updates(){return updates;}
-    boolean updaterVisible(){return visible && alive() && !failed;}
-    boolean enrolledForUpdateChecks(){return screen>=3 && screen!=12;}
-    boolean mayOfferUpdate(){return updaterVisible() && !busy() && screen!=2 && screen!=7 && screen!=11 && hasWindowFocus();}
+    boolean updaterVisible(){return visible && alive();}
+    boolean enrolledForUpdateChecks(){return !failed && screen>=3 && screen!=12;}
+    boolean mayOfferUpdate(){return !failed && updaterVisible() && !busy() && screen!=2 && screen!=7 && screen!=11 && hasWindowFocus();}
     private SharedPreferences prefs,statusPrefs;
     private int screen=1;
     private boolean started,visible,notificationRequest,failed;
@@ -47,7 +50,7 @@ public final class MainActivity extends Activity {
     private android.window.OnBackInvokedCallback modernBack;
     private void updateBackHandling(){
         if(Build.VERSION.SDK_INT<33)return;
-        boolean handles=(screen==2||screen==6||screen==7||screen==8||screen==9||screen==10||screen==11);
+        boolean handles=!failed && (screen==2||screen==6||screen==7||screen==8||screen==9||screen==10||screen==11);
         if(handles && modernBack==null){
             modernBack=this::onBackPressed;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,modernBack);
@@ -58,7 +61,7 @@ public final class MainActivity extends Activity {
     }
     private final Runnable observe=() -> {
         if(!started || failed || isFinishing() || isDestroyed()) return;
-        guarded(()->{
+        guardScreen(()->{
             // Do not rebuild a form, check box, modal, or IME on ordinary API updates.
             if(screen==2 && !store.token().isEmpty()) { show(statusScreen()); return; }
             if(screen>=3 && store.token().isEmpty()) { show(entryScreen()); return; }
@@ -84,16 +87,17 @@ public final class MainActivity extends Activity {
     }
     @Override public Object onRetainNonConfigurationInstance(){
         // In-memory only, deliberately omit the invite and any permission/consent decision.
-        return screen==2 ? OnboardingScreens.draft(getWindow().getDecorView()) : null;
+        return !failed && screen==2 ? OnboardingScreens.draft(getWindow().getDecorView()) : null;
     }
     public String themeMode(){return prefs.getString("theme","system");}
 
     @Override protected void onCreate(Bundle state){
         super.onCreate(state);
-        store=new SecureStore(this);prefs=getSharedPreferences(PREFS,MODE_PRIVATE);
-        statusPrefs=getSharedPreferences("radar_status_v1",MODE_PRIVATE);
-        updates=new UpdateUi(this);
-        guarded(()->{
+        guardScreen(()->{
+            // Updates use their own preferences, never the device token or SecureStore.
+            updates=new UpdateUi(this);
+            store=new SecureStore(this);prefs=getSharedPreferences(PREFS,MODE_PRIVATE);
+            statusPrefs=getSharedPreferences("radar_status_v1",MODE_PRIVATE);
             ui=new RadarUi(this,themeMode());
             int first=entryScreen();
             // No secrets or authorization decisions are restored from Android instance state.
@@ -111,10 +115,10 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onStart(){
         super.onStart();started=true;
-        prefs.registerOnSharedPreferenceChangeListener(changed);
-        statusPrefs.registerOnSharedPreferenceChangeListener(changed);
         if(!failed) {
-            guarded(()->{
+            guardScreen(()->{
+                prefs.registerOnSharedPreferenceChangeListener(changed);
+                statusPrefs.registerOnSharedPreferenceChangeListener(changed);
                 if(!store.token().isEmpty()) {
                     if(store.deletePending() || store.paused() && store.pausePending()) RadarScheduler.syncControl(this);
                     RadarScheduler.reconcile(this); // never turns consent on
@@ -123,15 +127,15 @@ public final class MainActivity extends Activity {
             observe.run();
         }
     }
-    @Override protected void onResume(){super.onResume();visible=true;if(!failed)updates.resume();}
-    @Override protected void onPause(){visible=false;updates.pause();cancelOwned();super.onPause();}
+    @Override protected void onResume(){super.onResume();visible=true;if(updates!=null){try{updates.resume();}catch(RuntimeException e){if(!failed)recover(e);else toast("Проверка обновления недоступна.");}}}
+    @Override protected void onPause(){visible=false;if(updates!=null)updates.pause();cancelOwned();super.onPause();}
     @Override protected void onStop(){
         started=false;cancelOwned();handler.removeCallbacks(observe);
-        prefs.unregisterOnSharedPreferenceChangeListener(changed);
-        statusPrefs.unregisterOnSharedPreferenceChangeListener(changed);
+        if(prefs!=null)prefs.unregisterOnSharedPreferenceChangeListener(changed);
+        if(statusPrefs!=null)statusPrefs.unregisterOnSharedPreferenceChangeListener(changed);
         super.onStop();
     }
-    @Override protected void onDestroy(){updates.destroy();if(Build.VERSION.SDK_INT>=33 && modernBack!=null){getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(modernBack);modernBack=null;}cancelOwned();operations.shutdownNow();handler.removeCallbacksAndMessages(null);super.onDestroy();}
+    @Override protected void onDestroy(){if(updates!=null)updates.destroy();if(Build.VERSION.SDK_INT>=33 && modernBack!=null){getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(modernBack);modernBack=null;}cancelOwned();operations.shutdownNow();handler.removeCallbacksAndMessages(null);super.onDestroy();}
     @Override protected void onSaveInstanceState(Bundle b){
         super.onSaveInstanceState(b);b.putInt("screen",screen);
         // Other Views, notably text fields, must not stash invitation codes.
@@ -144,12 +148,51 @@ public final class MainActivity extends Activity {
         if(failed)return;
         try {r.run();}
         catch(IllegalArgumentException e){toast("Проверь введённые значения и состояние подключения.");}
-        catch(RuntimeException e){
-            failed=true;cancelOwned();VolunteerRunner.cancelAll(this);
-            TextView t=new TextView(this);t.setTextSize(18);t.setGravity(Gravity.CENTER);t.setPadding(48,32,48,32);
-            t.setText("Radar остановлен. Не удалось безопасно прочитать настройки устройства. Закрой и снова открой приложение. Если ошибка повторится, обратись к администратору.");
-            setContentView(t);
+        catch(RuntimeException e){recover(e);}
+    }
+    // Rendering exceptions, even IllegalArgumentException, are not form validation errors.
+    private void guardScreen(Runnable action){
+        if(failed)return;
+        try{action.run();}catch(RuntimeException e){recover(e);}
+    }
+    private void recover(RuntimeException failure){
+        if(failed)return;
+        failed=true;
+        handler.removeCallbacks(observe);
+        cancelOwned();VolunteerRunner.cancelAll(this);
+        try{RadarScheduler.cancelMeasurements(this);}catch(RuntimeException ignored){/* workers independently require readable consent */}
+        try{updateBackHandling();}catch(RuntimeException ignored){/* system back exits recovery */}
+        String code="APP_START";
+        String detail="Не удалось открыть экран Radar. Это не обязательно ошибка данных. Попробуй ещё раз или проверь обновление.";
+        if(failure instanceof SecureStore.StoreException){
+            SecureStore.Failure reason=((SecureStore.StoreException)failure).reason();
+            code=reason.name();
+            switch(reason){
+                case KEY_UNAVAILABLE: detail="Хранилище ключей Android недоступно. Разблокируй устройство и попробуй ещё раз.";break;
+                case STORAGE_IO: detail="Не удалось прочитать или сохранить настройки. Проверь свободное место и попробуй ещё раз.";break;
+                case STATE_VERSION: detail="Эта версия Radar не поддерживает формат сохранённых настроек. Проверь обновление.";break;
+                case STATE_UNREADABLE: detail="Не удалось прочитать защищённые настройки. Попробуй ещё раз или проверь обновление.";break;
+            }
         }
+        // Diagnostics must never contain the exception message (it may include an origin or token).
+        android.util.Log.w("RadarStartup","Recovery: "+code);
+        // Do not depend on the design components or preferences that may have failed to initialize.
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setFitsSystemWindows(true);
+        LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setGravity(Gravity.CENTER_VERTICAL);
+        int pad=Math.round(24*getResources().getDisplayMetrics().density);
+        box.setPadding(pad,pad,pad,pad);
+        TextView heading=new TextView(this);heading.setTextSize(24);heading.setText("Radar приостановлен");box.addView(heading);
+        TextView body=new TextView(this);body.setTextSize(16);body.setPadding(0,pad/2,0,pad/2);
+        body.setText(detail+"\n\nДанные не сброшены. Код: "+code);box.addView(body);
+        Button retry=new Button(this);retry.setAllCaps(false);retry.setText("Повторить");box.addView(retry);
+        retry.setOnClickListener(v->{if(alive()){retry.setEnabled(false);recreate();}});
+        Button update=new Button(this);update.setAllCaps(false);update.setText("Проверить обновления");box.addView(update);
+        update.setOnClickListener(v->{
+            if(!updaterVisible())return;
+            try{if(updates==null)updates=new UpdateUi(this);updates.manualCheck();}
+            catch(RuntimeException ignored){toast("Проверка обновления сейчас недоступна.");}
+        });
+        scroll.addView(box);setContentView(scroll);
     }
     private static boolean isStatus(int id){return id==3||id==4||id==5||id==12;}
     private int historyScreen(){return store.history().length()==0?8:9;}
@@ -163,7 +206,7 @@ public final class MainActivity extends Activity {
         if(!s.approved)return 3;
         return store.background() && !store.paused() && store.publicOptIn() && RadarScheduler.notificationsAllowed(this)?5:4;
     }
-    public void show(int id){guarded(()->{
+    public void show(int id){guardScreen(()->{
         int page=id;
         if(page<1||page>12)page=entryScreen();
         if(store.token().isEmpty()&&!store.deletePending())page=store.consent()?2:1;

@@ -30,9 +30,14 @@ public class UpdateFeedTest {
         }
     }
     @Test public void checksOnlyOncePerDayUnlessManuallyRequested() {
-        long day=86400000L; assertTrue(UpdateFeed.due(100,0));
-        assertFalse(UpdateFeed.due(120,100)); assertTrue(UpdateFeed.due(day+100,100));
-        assertTrue(UpdateFeed.due(80,100)); // recover from future wall clock
+        long day=86400000L, retry=900000L;
+        assertTrue(UpdateFeed.due(100,0,0));
+        assertFalse(UpdateFeed.due(120,100,100)); assertTrue(UpdateFeed.due(day+100,100,100));
+        assertTrue(UpdateFeed.due(80,100,100)); // recover from future wall clock
+        // Transient error/cancellation: not a success, retry after 15 min, not 24 hours.
+        assertFalse(UpdateFeed.due(retry+99,0,100)); assertTrue(UpdateFeed.due(retry+100,0,100));
+        // A successful check still throttles for a day regardless of attempt age.
+        assertFalse(UpdateFeed.due(day+99,100,100));
     }
     static class Fake extends HttpsURLConnection {
         byte[] body; int status=200; boolean closed=false; long declared=-1;
@@ -45,10 +50,21 @@ public class UpdateFeedTest {
         public Certificate[] getServerCertificates(){return null;} public Certificate[] getLocalCertificates(){return null;}
         public String getCipherSuite(){return null;}
     }
+    @Test public void apkUsesSamePublicBranchAndRejectsWrongLengthBeforeStaging() throws Exception {
+        UpdateFeed.Release release=UpdateFeed.parse(DOC);
+        final Fake[] cell={null};
+        UpdateFeed f=new UpdateFeed(url->{
+            assertEquals("https://raw.githubusercontent.com/termux461/lizercool-radar/android-updates/updates/radar-2.apk",url.toExternalForm());
+            cell[0]=new Fake(url,"");cell[0].declared=release.size-1;return cell[0];
+        });
+        bad(()->f.download(null,release)); // response rejected before touching Context
+        assertTrue(cell[0].closed); assertFalse(cell[0].getInstanceFollowRedirects());
+        assertNull(cell[0].getRequestProperty("Authorization"));
+    }
     @Test public void fetchUsesOnlyManifestUrlAndRejectsRedirectsAndLargeBodies() throws Exception {
         for(int status:new int[]{200,301,302,307,308,304,403,404,206}){
             final Fake[] last={null};
-            UpdateFeed f=new UpdateFeed(url->{assertEquals("https://termux461.github.io/lizercool-radar/updates/latest.json",url.toString()); Fake c=new Fake(url,DOC);c.status=status;return last[0]=c;});
+            UpdateFeed f=new UpdateFeed(url->{assertEquals("https://raw.githubusercontent.com/termux461/lizercool-radar/android-updates/updates/latest.json",url.toString()); Fake c=new Fake(url,DOC);c.status=status;return last[0]=c;});
             if(status==200) assertEquals(2,f.latest().versionCode); else bad(f::latest);
             assertTrue(last[0].closed); assertFalse(last[0].getInstanceFollowRedirects()); assertFalse(last[0].getUseCaches());
             assertEquals("identity",last[0].getRequestProperty("Accept-Encoding")); assertNull(last[0].getRequestProperty("Authorization"));

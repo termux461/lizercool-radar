@@ -27,7 +27,13 @@ final class UpdateUi {
     private UpdateFeed.Release permissionOffer;
     private AlertDialog dialog;
     UpdateUi(MainActivity context){a=context;prefs=a.getSharedPreferences("radar_updates_v1",Context.MODE_PRIVATE);}
-    boolean autoEnabled(){return prefs.getBoolean("auto",true);}
+    boolean autoEnabled(){
+        // A broken optional preference must not break manual update/recovery or
+        // turn automatic networking back on after an indeterminate setting.
+        try{return prefs.getBoolean("auto",true);}catch(RuntimeException ignored){return false;}
+    }
+    private long time(String key){try{return prefs.getLong(key,0);}catch(RuntimeException ignored){return 0;}}
+    private void remember(String key){try{prefs.edit().putLong(key,System.currentTimeMillis()).apply();}catch(RuntimeException ignored){/* advisory only */}}
     void setAutoEnabled(boolean enabled){prefs.edit().putBoolean("auto",enabled).apply();if(enabled)resume();else if(active!=null&&!manual)pause();}
     private void toast(String s){if(a.updaterVisible())Toast.makeText(a,s,Toast.LENGTH_SHORT).show();}
     void resume(){
@@ -38,7 +44,8 @@ final class UpdateUi {
             else toast("Установка не разрешена. Обновление не скачано.");
             return;
         }
-        if(a.updaterVisible() && autoEnabled() && a.enrolledForUpdateChecks() && UpdateFeed.due(System.currentTimeMillis(),prefs.getLong("last",0)))check(false);
+        if(a.updaterVisible() && a.enrolledForUpdateChecks() && autoEnabled() &&
+                UpdateFeed.due(System.currentTimeMillis(),time("lastSuccess"),time("lastAttempt")))check(false);
     }
     void pause(){if(active!=null){UpdateFeed f=active;active=null;f.cancel();}if(dialog!=null)dialog.dismiss();dialog=null;}
     void destroy(){
@@ -58,13 +65,13 @@ final class UpdateUi {
         final UpdateFeed f;
         try {f=feed(explicit);}catch(IOException e){if(explicit)toast("Нет подключения к интернету.");return;}
         active=f;manual=explicit;
-        prefs.edit().putLong("last",System.currentTimeMillis()).apply();
+        remember("lastAttempt");
         if(explicit)toast("Проверяю версию Radar…");
         worker.execute(()->{
             try{
                 UpdateFeed.Release r=f.latest();boolean newer=r.versionCode>installed();
                 main.post(()->{
-                    if(active!=f)return;active=null;
+                    if(active!=f)return;active=null;remember("lastSuccess");
                     if(!a.updaterVisible())return;
                     if(newer && (explicit || a.mayOfferUpdate()))offer(r);
                     else if(newer)toast("Доступна версия "+r.versionName+". Открой обновления в настройках.");

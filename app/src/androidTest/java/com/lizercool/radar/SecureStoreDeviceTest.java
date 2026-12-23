@@ -64,6 +64,64 @@ public class SecureStoreDeviceTest {
         assertTrue(reopened.reserveHost("third.example",hex(104),1,n+3).isEmpty());
         assertFalse(reopened.reserveHost("one.example",hex(105),1,n+86_400_004L).isEmpty());
     }
+    @Test public void staleRepliesCannotMutateNewEnrollmentOrReportProgress(){
+        join(); long old=s.generation();
+        s.requestDelete(); long deleting=s.generation(); s.clearDevice(); join(); long current=s.generation();
+        android.content.SharedPreferences prefs=target.getSharedPreferences("qa_response_"+isolated.getName(),0);
+        Context runnerContext=new ContextWrapper(target){
+            @Override public Context getApplicationContext(){return this;}
+            @Override public android.content.SharedPreferences getSharedPreferences(String name,int mode){return prefs;}
+        };
+        VolunteerRunner r=new VolunteerRunner(runnerContext);
+        prefs.edit().putString("state","active").putLong("retry_at",42).commit();
+        assertEquals(VolunteerRunner.Outcome.SKIPPED,r.auth(old));
+        assertEquals(VolunteerRunner.Outcome.SKIPPED,r.finishDeletion(deleting,false));
+        assertEquals(VolunteerRunner.Outcome.SKIPPED,r.finishUpload("not-pending",old));
+        assertEquals(VolunteerRunner.Outcome.SKIPPED,r.finishUpload("not-pending",current));
+        assertEquals(current,s.generation()); assertFalse(s.paused()); assertEquals(token,s.token());
+        assertEquals("active",prefs.getString("state","")); assertFalse(prefs.contains("auth"));
+        assertEquals(42,prefs.getLong("retry_at",0)); assertFalse(prefs.contains("completed"));
+        assertEquals(VolunteerRunner.Outcome.AUTH,r.auth(current));
+        assertTrue(s.paused()); assertTrue(prefs.getBoolean("auth",false));
+        prefs.edit().clear().commit();
+    }
+    @Test public void failedPauseSurvivesStorageRecoveryAndFreshContext() throws Exception {
+        join();s.setBackground(true);
+        long old=s.generation();
+        assertTrue(s.canMeasure(old));
+        File state=new File(isolated,"radar-node.v1");
+        byte[] good=Files.readAllBytes(state.toPath()), bad=good.clone();
+        bad[0]=7;Files.write(state.toPath(),bad);
+        try{s.setPaused(true);fail("pause write should fail on unreadable state");}
+        catch(SecureStore.StoreException expected){assertEquals(SecureStore.Failure.STATE_VERSION,expected.reason());}
+        assertTrue(new File(isolated,PauseLatch.FILE_NAME).isFile());
+        Files.write(state.toPath(),good);
+        // A fresh Context has no previous in-memory latch: only the durable marker can stop it.
+        Context reopenedContext=new ContextWrapper(target) {
+            @Override public Context getApplicationContext(){return this;}
+            @Override public File getNoBackupFilesDir(){return isolated;}
+        };
+        SecureStore reopened=new SecureStore(reopenedContext);
+        assertTrue(reopened.paused());assertTrue(reopened.pausePending());
+        assertFalse(reopened.canMeasure(old));
+        long stopped=reopened.generation();
+        assertFalse(reopened.canMeasure(stopped));assertNotEquals(old,stopped);
+        assertEquals(token,reopened.token());
+        reopened.setNetworkPolicy(true,false,25,10);
+        assertTrue(reopened.paused());assertFalse(reopened.canMeasure(reopened.generation()));
+        reopened.setPaused(false); // explicit resume after healthy state retained
+        assertTrue(reopened.canMeasure(reopened.generation()));
+        assertFalse(new File(isolated,PauseLatch.FILE_NAME).exists());
+        assertFalse(reopened.canMeasure(old));
+    }
+    @Test public void invalidPauseMarkerNeverGrantsMeasurement() throws Exception {
+        join();File marker=new File(isolated,PauseLatch.FILE_NAME);
+        assertTrue(marker.mkdir());
+        assertFalse(s.canMeasure(s.generation()));assertTrue(s.paused());
+        try{s.setPaused(false);fail("invalid marker must never be cleared automatically");}
+        catch(SecureStore.StoreException expected){assertEquals(SecureStore.Failure.STORAGE_IO,expected.reason());}
+        assertTrue(marker.isDirectory());assertFalse(s.canMeasure(s.generation()));
+    }
     @Test public void persistedRetryAndConfirmedDeletion(){
         join();long t=System.currentTimeMillis(),g=s.generation();
         String exact="{\"check_id\":3,\"lease_id\":\""+lease+"\",\"ok\":true,\"latency_ms\":12}";

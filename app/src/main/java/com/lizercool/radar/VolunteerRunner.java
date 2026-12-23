@@ -168,17 +168,15 @@ public final class VolunteerRunner {
                 try {
                     api.deleteMe();
                     requireCurrent();
-                    store.clearDevice(); status.edit().clear().putString("state","deleted").commit();
-                    return Outcome.SUCCESS;
+                    return finishDeletion(generation,true);
                 } catch (RadarApi.ApiException e) {
                     if(e.status!=401) throw e;
-                    requireCurrent(); store.clearDevice(); status.edit().clear().putString("state","delete_unconfirmed").commit();
-                    return Outcome.AUTH;
+                    requireCurrent(); return finishDeletion(generation,false);
                 }
             }
             JSONObject me;
             try { me=api.me(); }
-            catch(RadarApi.ApiException e) { if(e.status==401) return auth(); throw e; }
+            catch(RadarApi.ApiException e) { if(e.status==401) return auth(generation); throw e; }
             requireCurrent(); noteMe(me);
             boolean blocked=flag(me,"blocked"), approved=flag(me,"approved");
             if(stopOnly) {
@@ -288,7 +286,7 @@ public final class VolunteerRunner {
                     if(flag(me,"blocked")) { if(!store.paused()) store.setPaused(true); setState("blocked"); return Outcome.BLOCKED; }
                     if(!store.paused()) store.setPaused(true);
                     setState("server_denied"); return Outcome.BLOCKED;
-                } catch(RadarApi.ApiException check) { if(check.status==401) return auth(); }
+                } catch(RadarApi.ApiException check) { if(check.status==401) return auth(generation); }
                   catch(Stopped stopped) { return Outcome.SKIPPED; }
                   catch(IOException ignored) { }
                 setOffline(); return backoff(-1);
@@ -325,10 +323,15 @@ public final class VolunteerRunner {
             throw e;
         }
         requireMeasurement();
-        if(store.finishPendingResult(exact,generation)) {
+        return finishUpload(exact,generation);
+    }
+    Outcome finishUpload(String exact,long expected) {
+        boolean finished=store.commitResponseFor(expected,()->{
+            if(!store.finishPendingResult(exact,expected)) return false;
             status.edit().putLong("completed",status.getLong("completed",0)+1).putLong("contact",System.currentTimeMillis()).apply();
-        }
-        setState("idle"); resetBackoff(); return Outcome.SUCCESS;
+            setState("idle"); resetBackoff(); return true;
+        });
+        return finished?Outcome.SUCCESS:Outcome.SKIPPED;
     }
     private boolean sameGenerationAndNetwork() {
         return !cancelled && !Thread.currentThread().isInterrupted() && store.generation()==generation &&
@@ -403,11 +406,23 @@ public final class VolunteerRunner {
     }
     private void setOffline() { status.edit().putBoolean("offline",true).putString("state",store.deletePending()?"deleting":"offline").apply(); }
     private void setState(String value) { status.edit().putString("state",value).putBoolean("offline",false).apply(); }
-    private Outcome auth() {
-        if(!store.paused()) store.setPaused(true);
-        status.edit().putBoolean("auth",true).putBoolean("offline",false).putBoolean("approved",false)
-            .putBoolean("blocked",false).putString("state","auth").apply();
-        return Outcome.AUTH;
+    Outcome auth(long expected) {
+        boolean current=store.commitResponseFor(expected,()->{
+            if(!store.paused()) store.setPaused(true);
+            status.edit().putBoolean("auth",true).putBoolean("offline",false).putBoolean("approved",false)
+                .putBoolean("blocked",false).putString("state","auth").apply();
+            return true;
+        });
+        return current?Outcome.AUTH:Outcome.SKIPPED;
+    }
+    Outcome finishDeletion(long expected,boolean confirmed) {
+        boolean current=store.commitResponseFor(expected,()->{
+            if(!store.deletePending()) return false;
+            store.clearDevice();
+            status.edit().clear().putString("state",confirmed?"deleted":"delete_unconfirmed").commit();
+            return true;
+        });
+        return !current?Outcome.SKIPPED:confirmed?Outcome.SUCCESS:Outcome.AUTH;
     }
     private Outcome backoff(long requested) {
         int failures=Math.min(8,status.getInt("failures",0)+1);

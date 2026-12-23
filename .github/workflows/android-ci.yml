@@ -26,7 +26,7 @@ jobs:
           [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] || { echo 'Disk cleanup is only allowed on disposable GitHub-hosted runners'; exit 1; }
           df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
           # These unrelated preinstalled toolchains are unused by Android/Gradle.
-          # Do not delete Android SDK, Java, workspace or all hostedtoolcache.
+          # Do not delete the Android SDK, Java, workspace or all hostedtoolcache.
           for path in /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL; do
             if [[ -d "$path" && ! -L "$path" ]]; then
               sudo du -sh -- "$path"
@@ -45,6 +45,17 @@ jobs:
         run: |
           bash gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
           bash qa/release-check.sh app/build/outputs/apk/debug/app-debug.apk
+      - name: Check out 0.1.1 sources for the in-place upgrade test
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: termux461/lizercool-radar
+          ref: 32b22d5a13f7308fe7dd4b73e58cfbf16d39f714
+          path: qa-baseline-011
+          persist-credentials: false
+      - name: Build the previous APK with the same disposable debug signer
+        run: |
+          install -m 0644 qa/upgrade/UpgradeFixture.java qa-baseline-011/app/src/androidTest/java/com/lizercool/radar/UpgradeFixture.java
+          bash gradlew -p qa-baseline-011 --no-daemon assembleDebug assembleDebugAndroidTest
       - name: Install official Ubuntu emulator runtime libraries
         shell: bash
         run: |
@@ -108,7 +119,8 @@ jobs:
           mkdir -p "$ANDROID_AVD_HOME"
           image='system-images;android-33;google_apis;x86_64'
           printf 'no\n' | avdmanager create avd -n radar-ci -k "$image" --path "$ANDROID_AVD_HOME/radar-ci.avd" --force 2>&1 | tee "$logdir/avdmanager.log"
-          # Keep full API 33 system image; limit only userdata to 3 GiB.
+          # The current emulator defaults to a 12 GiB data partition. Keep
+          # the full API 33 system image and limit only userdata to 3 GiB.
           python3 - "$ANDROID_AVD_HOME/radar-ci.avd/config.ini" <<'PYAVD'
           from pathlib import Path
           import re, sys
@@ -149,8 +161,9 @@ jobs:
           "$adb" -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r' | grep -Fx 33
           "$adb" -s "$serial" shell input keyevent 82
           export ANDROID_SERIAL="$serial"
+          bash qa/upgrade/check.sh "$adb" "$serial" "$logdir"
           bash gradlew --no-daemon connectedDebugAndroidTest
-          # A green Gradle command without all ten real device-test results
+          # A green Gradle command without all required device-test results
           # (including assumptions that should hold after wipe-data) is not enough.
           python3 - <<'PYTEST'
           import pathlib, xml.etree.ElementTree as ET
@@ -161,11 +174,19 @@ jobs:
           required = {
               'deniedNotificationsCannotEnableBackground',
               'userMustConsentAndRegistrationRequiresInput',
+              'freshWindowDisplaysWelcomeNotRecovery',
+              'temporarilyUnavailableDirectoryDoesNotLosePriorState',
+              'futureVersionIsKeptEvenAfterAnAttemptedWrite',
+              'retryAfterTransientUiFaultRestoresWelcomeWithoutReset',
               'dedicatedChannelAndPrivateReceiver',
               'freshInstallationCannotWorkAndStaleVersionCannotRun',
               'grantOriginBindingAndTamper',
               'rollingBudgetAcrossProcessAndClockRollback',
               'persistedRetryAndConfirmedDeletion',
+              'staleRepliesCannotMutateNewEnrollmentOrReportProgress',
+              'failedPauseSurvivesStorageRecoveryAndFreshContext',
+              'invalidPauseMarkerNeverGrantsMeasurement',
+              'pauseWhileDirectoryUnavailableBlocksAndPersistsAfterRecovery',
               'receiverIsPrivateAndNoPrivilegedInstallPermission',
               'refusesImplicitMismatchedAndUriGrantConfirmations',
               'explicitNonSystemTargetIsRejected',
@@ -187,3 +208,4 @@ jobs:
             ${{ runner.temp }}/radar-emulator/
           retention-days: 7
           if-no-files-found: warn
+
