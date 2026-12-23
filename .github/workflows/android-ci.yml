@@ -33,22 +33,93 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -c /dev/kvm
+          # Explicit SDK paths avoid conflicting preinstalled adb binaries.
+          emu="$ANDROID_HOME/emulator/emulator"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          serial=emulator-5554
+          logdir="$RUNNER_TEMP/radar-emulator"
+          mkdir -p "$logdir"
+          emulator_pid=''
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if (( rc != 0 )); then
+              echo "::error::Android emulator or device tests failed (exit $rc)"
+              if [[ -f "$logdir/emulator.log" ]]; then
+                tail -n 150 "$logdir/emulator.log" || true
+              fi
+              timeout 10 "$adb" devices -l || true
+              timeout 15 "$adb" -s "$serial" logcat -d -t 300 >"$logdir/logcat.log" 2>&1 || true
+            fi
+            timeout 10 "$adb" -s "$serial" emu kill >/dev/null 2>&1 || true
+            if [[ -n "$emulator_pid" ]]; then
+              kill "$emulator_pid" 2>/dev/null || true
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+
+          test -c /dev/kvm || { echo 'Hosted runner lacks /dev/kvm'; exit 1; }
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$emu" -accel-check 2>&1 | tee "$logdir/acceleration.log"
+          "$emu" -version >"$logdir/version.log" 2>&1
+          "$adb" version >>"$logdir/version.log"
+          cat "$logdir/version.log"
+          # Do not wait-for-device blindly: start adb first, then watch the
+          # emulator process while polling exactly its chosen serial.
+          "$adb" kill-server
+          "$adb" start-server
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/radar-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           image='system-images;android-33;google_apis;x86_64'
-          printf 'no\n' | avdmanager create avd -n radar-ci -k "$image" --force
-          "$ANDROID_HOME/emulator/emulator" -avd radar-ci -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot >"$RUNNER_TEMP/radar-emulator.log" 2>&1 &
+          printf 'no\n' | avdmanager create avd -n radar-ci -k "$image" --force 2>&1 | tee "$logdir/avdmanager.log"
+          "$emu" -avd radar-ci -port 5554 -adb-path "$adb" \
+            -accel on -gpu swiftshader -feature -Vulkan \
+            -no-window -no-audio -no-boot-anim -no-metrics \
+            -no-snapshot -wipe-data -memory 2048 -cores 2 \
+            >"$logdir/emulator.log" 2>&1 &
           emulator_pid=$!
-          trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
-          timeout 180 adb wait-for-device
-          for _ in $(seq 1 180); do
-            kill -0 "$emulator_pid" || { tail -80 "$RUNNER_TEMP/radar-emulator.log"; exit 1; }
-            [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]] && break
+          deadline=$((SECONDS + 480))
+          booted=false
+          while (( SECONDS < deadline )); do
+            kill -0 "$emulator_pid" 2>/dev/null || { echo 'Emulator exited before boot'; exit 1; }
+            state="$(timeout 5 "$adb" -s "$serial" get-state 2>/dev/null || true)"
+            if [[ "$state" == device ]]; then
+              boot="$(timeout 5 "$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+              if [[ "$boot" == 1 ]] && timeout 10 "$adb" -s "$serial" shell pm path android >/dev/null 2>&1; then
+                booted=true
+                break
+              fi
+            fi
             sleep 2
           done
-          [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]
-          adb shell input keyevent 82
+          [[ "$booted" == true ]] || { echo 'Android did not boot in 8 minutes'; exit 124; }
+          "$adb" -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r' | grep -Fx 33
+          "$adb" -s "$serial" shell input keyevent 82
+          export ANDROID_SERIAL="$serial"
           bash gradlew --no-daemon connectedDebugAndroidTest
+          # A green Gradle command without all seven real device-test results
+          # (including assumptions that should hold after wipe-data) is not enough.
+          python3 - <<'PYTEST'
+          import pathlib, xml.etree.ElementTree as ET
+          reports = list(pathlib.Path('app/build/outputs/androidTest-results').rglob('TEST-*.xml'))
+          assert reports, 'No instrumentation XML reports found'
+          cases = [c for report in reports for c in ET.parse(report).iter('testcase')]
+          names = {c.get('name') for c in cases}
+          required = {
+              'deniedNotificationsCannotEnableBackground',
+              'userMustConsentAndRegistrationRequiresInput',
+              'dedicatedChannelAndPrivateReceiver',
+              'freshInstallationCannotWorkAndStaleVersionCannotRun',
+              'grantOriginBindingAndTamper',
+              'rollingBudgetAcrossProcessAndClockRollback',
+              'persistedRetryAndConfirmedDeletion',
+          }
+          assert required <= names, 'Missing device tests: ' + str(required - names)
+          failed = [c.get('name') for c in cases if any(c.find(tag) is not None for tag in ('failure', 'error', 'skipped'))]
+          assert not failed, 'Device tests failed or skipped: ' + str(failed)
+          print(f'{len(cases)} instrumentation tests ran; no failures/skips.')
+          PYTEST
       - name: Upload test and lint reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -58,5 +129,6 @@ jobs:
             app/build/reports/
             app/build/outputs/androidTest-results/
             app/build/test-results/
+            ${{ runner.temp }}/radar-emulator/
           retention-days: 7
           if-no-files-found: warn
